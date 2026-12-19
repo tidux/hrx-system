@@ -79,7 +79,11 @@ const char* kGlmTokenizerJson = R"({
       "path": 27,
       "true": 28,
       "ls -la": 29,
-      "open_tool": 30
+      "open_tool": 30,
+      "><": 32,
+      ">true": 33,
+      ">command": 34,
+      ">cmd": 35
     },
     "merges": []
   }
@@ -250,8 +254,11 @@ TEST_F(ToolConstraintTest, LagunaGlmBlocksUndeclaredCmdParameter) {
   EXPECT_FALSE(loom_serve_text_tool_constraint_is_constrained(constraint));
   const auto val_stops =
       loom_serve_text_tool_constraint_verification_stops(constraint);
-  ASSERT_EQ(val_stops.count, 1u);
+  ASSERT_EQ(val_stops.count, 4u);
   EXPECT_EQ(val_stops.token_ids[0], Id("</tool_call>"));
+  EXPECT_EQ(val_stops.token_ids[1], Id("><"));
+  EXPECT_EQ(val_stops.token_ids[2], Id(">"));
+  EXPECT_EQ(val_stops.token_ids[3], Id("</"));
 
   // Argument value is unconstrained until </arg_value>.
   const int32_t val_and_close[] = {Id("ls -la"), Id("</"), Id("arg"),
@@ -297,6 +304,77 @@ TEST_F(ToolConstraintTest, LagunaGlmBlocksUndeclaredCmdParameter) {
   EXPECT_TRUE(IsAllowed(mask, Id("path")));
   EXPECT_FALSE(IsAllowed(mask, Id("command")));
   EXPECT_FALSE(IsAllowed(mask, Id("cmd")));
+
+  loom_serve_text_tool_constraint_free(constraint);
+}
+
+TEST_F(ToolConstraintTest, AllowsCrossBoundaryBpeTokensAndBlocksInvalidKey) {
+  loom_serve_text_tool_constraint_t* constraint = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_tool_constraint_create(
+      vocab_, loom_serve_text_tool_syntax_glm(),
+      iree_make_cstring_view(kToolsJson), iree_allocator_system(),
+      &constraint));
+
+  // TOOL_NAME -> ARG_KEY via merged ">command" token while blocking ">cmd".
+  const int32_t open_name[] = {Id("<tool_call>"), Id("shell"), Id("<"),
+                               Id("arg"), Id("_key")};
+  IREE_ASSERT_OK(
+      loom_serve_text_tool_constraint_consume(constraint, 5, open_name));
+  EXPECT_EQ(loom_serve_text_tool_constraint_state(constraint),
+            LOOM_SERVE_TEXT_TOOL_CONSTRAINT_TOOL_NAME);
+
+  loom_serve_text_token_mask_t mask = {0};
+  bool constrained = false;
+  IREE_ASSERT_OK(loom_serve_text_tool_constraint_fill_mask(
+      constraint, mask_storage_.data(), mask_storage_.size(), &mask,
+      &constrained));
+  ASSERT_TRUE(constrained);
+  EXPECT_TRUE(IsAllowed(mask, Id(">")));
+  EXPECT_TRUE(IsAllowed(mask, Id(">command")));
+  EXPECT_FALSE(IsAllowed(mask, Id(">cmd")));
+  EXPECT_FALSE(IsAllowed(mask, Id(">true")));
+
+  // Consuming ">command" crosses TOOL_NAME -> ARG_KEY with buffer "command".
+  const int32_t cross_to_key = Id(">command");
+  IREE_ASSERT_OK(
+      loom_serve_text_tool_constraint_consume(constraint, 1, &cross_to_key));
+  EXPECT_EQ(loom_serve_text_tool_constraint_state(constraint),
+            LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY);
+
+  // Finish command value, bridge with "><", then test ">true" closing
+  // "<arg_value" on the "approved" parameter.
+  const int32_t to_approved_val[] = {
+      Id("</"),       Id("arg"),    Id("_key"),   Id("><"),   Id("arg"),
+      Id("_value"),   Id(">"),      Id("ls -la"), Id("</"),   Id("arg"),
+      Id("_value"),   Id("><"),     Id("arg"),    Id("_key"), Id(">"),
+      Id("approved"), Id("</"),     Id("arg"),    Id("_key"), Id("><"),
+      Id("arg"),      Id("_value"),
+  };
+  IREE_ASSERT_OK(loom_serve_text_tool_constraint_consume(
+      constraint, IREE_ARRAYSIZE(to_approved_val), to_approved_val));
+  EXPECT_EQ(loom_serve_text_tool_constraint_state(constraint),
+            LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY);
+
+  IREE_ASSERT_OK(loom_serve_text_tool_constraint_fill_mask(
+      constraint, mask_storage_.data(), mask_storage_.size(), &mask,
+      &constrained));
+  ASSERT_TRUE(constrained);
+  EXPECT_TRUE(IsAllowed(mask, Id(">")));
+  EXPECT_TRUE(IsAllowed(mask, Id(">true")));
+
+  // Consuming ">true" crosses ARG_KEY -> ARG_VALUE cleanly.
+  const int32_t cross_to_val = Id(">true");
+  IREE_ASSERT_OK(
+      loom_serve_text_tool_constraint_consume(constraint, 1, &cross_to_val));
+  EXPECT_EQ(loom_serve_text_tool_constraint_state(constraint),
+            LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE);
+
+  const int32_t close_call[] = {Id("</"), Id("arg"), Id("_value"), Id(">"),
+                                Id("</tool_call>")};
+  IREE_ASSERT_OK(
+      loom_serve_text_tool_constraint_consume(constraint, 5, close_call));
+  EXPECT_EQ(loom_serve_text_tool_constraint_state(constraint),
+            LOOM_SERVE_TEXT_TOOL_CONSTRAINT_IDLE);
 
   loom_serve_text_tool_constraint_free(constraint);
 }

@@ -61,6 +61,9 @@ struct loom_serve_text_tool_constraint_t {
 
   int32_t call_open_stop;
   int32_t value_close_stop;
+  int32_t value_close_prefix_stop;
+  int32_t value_close_end_stop;
+  int32_t value_close_bridge_stop;
   int32_t call_close_stop;
 
   loom_serve_text_tool_constraint_state_t state;
@@ -459,6 +462,9 @@ iree_status_t loom_serve_text_tool_constraint_create(
   constraint->vocab = vocab;
   constraint->call_open_stop = -1;
   constraint->value_close_stop = -1;
+  constraint->value_close_prefix_stop = -1;
+  constraint->value_close_end_stop = -1;
+  constraint->value_close_bridge_stop = -1;
   constraint->call_close_stop = -1;
   iree_string_builder_initialize(host_allocator, &constraint->buffer);
 
@@ -475,6 +481,32 @@ iree_status_t loom_serve_text_tool_constraint_create(
       vocab, constraint->syntax.value_close);
   constraint->call_close_stop = loom_serve_text_tool_vocab_find_exact(
       vocab, constraint->syntax.after_value_to_close);
+  if (constraint->value_close_stop < 0 &&
+      constraint->syntax.value_close.size >= 2) {
+    // When value_close is multi-token (e.g. "</arg_value>" -> "</", "arg",
+    // "_value", ">"), also register its closing/bridging token pieces as
+    // verification stops so speculative decoding halts before crossing into
+    // AFTER_ARG_VALUE / ARG_KEY without a token mask.
+    const iree_string_view_t vc = constraint->syntax.value_close;
+    const iree_string_view_t close_end =
+        iree_string_view_substr(vc, vc.size - 1, 1);
+    constraint->value_close_end_stop =
+        loom_serve_text_tool_vocab_find_exact(vocab, close_end);
+    constraint->value_close_prefix_stop =
+        loom_serve_text_tool_vocab_find_exact(vocab, IREE_SV("</"));
+    if (constraint->value_close_prefix_stop < 0) {
+      constraint->value_close_prefix_stop =
+          loom_serve_text_tool_vocab_find_exact(
+              vocab, iree_string_view_substr(vc, 0, 2));
+    }
+    if (constraint->syntax.after_value_to_key.size >= 1) {
+      char bridge[2] = {vc.data[vc.size - 1],
+                        constraint->syntax.after_value_to_key.data[0]};
+      constraint->value_close_bridge_stop =
+          loom_serve_text_tool_vocab_find_exact(
+              vocab, iree_make_string_view(bridge, sizeof(bridge)));
+    }
+  }
 
   if (!tools_json.size) {
     *out_constraint = constraint;
@@ -631,6 +663,11 @@ loom_serve_text_tool_constraint_verification_stops(
   } else if (constraint->state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE) {
     loom_serve_text_tool_append_stop(&stops, constraint->value_close_stop);
     loom_serve_text_tool_append_stop(&stops, constraint->call_close_stop);
+    loom_serve_text_tool_append_stop(&stops,
+                                     constraint->value_close_bridge_stop);
+    loom_serve_text_tool_append_stop(&stops, constraint->value_close_end_stop);
+    loom_serve_text_tool_append_stop(&stops,
+                                     constraint->value_close_prefix_stop);
   }
   return stops;
 }
@@ -683,11 +720,21 @@ static bool loom_serve_text_concat_matches_at(iree_string_view_t part_a,
          memcmp(part_b.data + b_offset, slice.data, slice.size) == 0;
 }
 
-static bool loom_serve_text_concat_equals(iree_string_view_t part_a,
-                                          iree_string_view_t part_b,
-                                          iree_string_view_t text) {
-  return text.size == part_a.size + part_b.size &&
-         loom_serve_text_concat_matches_at(part_a, part_b, 0, text);
+static bool loom_serve_text_view_starts_with_concat(iree_string_view_t text,
+                                                    iree_string_view_t part_a,
+                                                    iree_string_view_t part_b) {
+  const iree_host_size_t target_size = part_a.size + part_b.size;
+  if (text.size < target_size) {
+    return false;
+  }
+  if (part_a.size && memcmp(text.data, part_a.data, part_a.size) != 0) {
+    return false;
+  }
+  if (part_b.size &&
+      memcmp(text.data + part_a.size, part_b.data, part_b.size) != 0) {
+    return false;
+  }
+  return true;
 }
 
 static iree_host_size_t loom_serve_text_find_substring(
@@ -797,9 +844,12 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
     }
 
     // Constrained states: TOOL_NAME, ARG_KEY, AFTER_ARG_VALUE.
+    // A single BPE token may span a state boundary (e.g. ">true" closing
+    // "<arg_value>" and starting the value, or ">name" closing "<arg_key>" and
+    // starting a key). Transition on a full prefix match and carry any trailing
+    // bytes forward in |remaining|.
     IREE_RETURN_IF_ERROR(
         iree_string_builder_append_string(&constraint->buffer, remaining));
-    remaining = iree_string_view_empty();
     const iree_string_view_t buf =
         iree_string_builder_view(&constraint->buffer);
 
@@ -810,8 +860,13 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
         const iree_string_view_t name =
             loom_serve_text_tool_name(constraint, i);
         if (loom_serve_text_tool_can_have_keys(&constraint->tools[i])) {
-          if (loom_serve_text_concat_equals(
-                  name, constraint->syntax.name_to_key, buf)) {
+          if (loom_serve_text_view_starts_with_concat(
+                  buf, name, constraint->syntax.name_to_key)) {
+            const iree_host_size_t consumed =
+                name.size + constraint->syntax.name_to_key.size;
+            const iree_host_size_t tail_len = buf.size - consumed;
+            remaining = iree_string_view_substr(
+                remaining, remaining.size - tail_len, tail_len);
             constraint->active_tool = i;
             iree_string_builder_reset(&constraint->buffer);
             constraint->state = constraint->tools[i].has_properties
@@ -825,8 +880,13 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
             any_prefix = true;
           }
         }
-        if (loom_serve_text_concat_equals(
-                name, constraint->syntax.name_to_close, buf)) {
+        if (loom_serve_text_view_starts_with_concat(
+                buf, name, constraint->syntax.name_to_close)) {
+          const iree_host_size_t consumed =
+              name.size + constraint->syntax.name_to_close.size;
+          const iree_host_size_t tail_len = buf.size - consumed;
+          remaining = iree_string_view_substr(
+              remaining, remaining.size - tail_len, tail_len);
           loom_serve_text_tool_constraint_reset(constraint);
           transitioned = true;
           break;
@@ -836,8 +896,11 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
           any_prefix = true;
         }
       }
-      if (!transitioned && !any_prefix) {
-        loom_serve_text_tool_constraint_reset(constraint);
+      if (!transitioned) {
+        remaining = iree_string_view_empty();
+        if (!any_prefix) {
+          loom_serve_text_tool_constraint_reset(constraint);
+        }
       }
       continue;
     }
@@ -850,8 +913,13 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
       for (iree_host_size_t i = 0; i < tool->param_count; ++i) {
         const iree_string_view_t param =
             loom_serve_text_tool_param_name(constraint, tool->param_begin + i);
-        if (loom_serve_text_concat_equals(
-                param, constraint->syntax.key_to_value, buf)) {
+        if (loom_serve_text_view_starts_with_concat(
+                buf, param, constraint->syntax.key_to_value)) {
+          const iree_host_size_t consumed =
+              param.size + constraint->syntax.key_to_value.size;
+          const iree_host_size_t tail_len = buf.size - consumed;
+          remaining = iree_string_view_substr(
+              remaining, remaining.size - tail_len, tail_len);
           iree_string_builder_reset(&constraint->buffer);
           constraint->state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE;
           transitioned = true;
@@ -862,8 +930,11 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
           any_prefix = true;
         }
       }
-      if (!transitioned && !any_prefix) {
-        loom_serve_text_tool_constraint_reset(constraint);
+      if (!transitioned) {
+        remaining = iree_string_view_empty();
+        if (!any_prefix) {
+          loom_serve_text_tool_constraint_reset(constraint);
+        }
       }
       continue;
     }
@@ -874,8 +945,14 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
       bool any_prefix = false;
       bool transitioned = false;
       if (loom_serve_text_tool_can_have_keys(tool)) {
-        if (iree_string_view_equal(buf,
-                                   constraint->syntax.after_value_to_key)) {
+        if (loom_serve_text_view_starts_with_concat(
+                buf, constraint->syntax.after_value_to_key,
+                iree_string_view_empty())) {
+          const iree_host_size_t consumed =
+              constraint->syntax.after_value_to_key.size;
+          const iree_host_size_t tail_len = buf.size - consumed;
+          remaining = iree_string_view_substr(
+              remaining, remaining.size - tail_len, tail_len);
           iree_string_builder_reset(&constraint->buffer);
           constraint->state = tool->has_properties
                                   ? LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY
@@ -888,8 +965,14 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
         }
       }
       if (!transitioned) {
-        if (iree_string_view_equal(buf,
-                                   constraint->syntax.after_value_to_close)) {
+        if (loom_serve_text_view_starts_with_concat(
+                buf, constraint->syntax.after_value_to_close,
+                iree_string_view_empty())) {
+          const iree_host_size_t consumed =
+              constraint->syntax.after_value_to_close.size;
+          const iree_host_size_t tail_len = buf.size - consumed;
+          remaining = iree_string_view_substr(
+              remaining, remaining.size - tail_len, tail_len);
           loom_serve_text_tool_constraint_reset(constraint);
           transitioned = true;
         } else if (loom_serve_text_concat_matches_at(
@@ -898,8 +981,11 @@ static iree_status_t loom_serve_text_tool_constraint_feed_bytes(
           any_prefix = true;
         }
       }
-      if (!transitioned && !any_prefix) {
-        loom_serve_text_tool_constraint_reset(constraint);
+      if (!transitioned) {
+        remaining = iree_string_view_empty();
+        if (!any_prefix) {
+          loom_serve_text_tool_constraint_reset(constraint);
+        }
       }
       continue;
     }
@@ -931,17 +1017,210 @@ iree_status_t loom_serve_text_tool_constraint_consume(
   return iree_ok_status();
 }
 
-typedef struct loom_serve_text_tool_target_t {
-  iree_string_view_t part_a;
-  iree_string_view_t part_b;
-} loom_serve_text_tool_target_t;
-
-static iree_host_size_t loom_serve_text_tool_collect_targets(
+// Simulates whether appending |piece| from |(state, active_tool, buf)| stays
+// valid across one or more FSM state boundaries (supporting BPE tokens such as
+// ">true" or ">name" that close a tag and begin the next state in one token).
+static bool loom_serve_text_tool_piece_valid(
     const loom_serve_text_tool_constraint_t* constraint,
-    iree_string_view_t prefix, loom_serve_text_tool_target_t* out_targets,
-    iree_host_size_t capacity, uint64_t first_byte_mask[4]) {
+    loom_serve_text_tool_constraint_state_t state, iree_host_size_t active_tool,
+    iree_string_view_t buf, iree_string_view_t piece) {
+  while (piece.size) {
+    if (state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_IDLE) {
+      const iree_host_size_t pos =
+          loom_serve_text_find_substring(piece, constraint->syntax.call_open);
+      if (pos == IREE_STRING_VIEW_NPOS) {
+        return true;
+      }
+      piece = iree_string_view_remove_prefix(
+          piece, pos + constraint->syntax.call_open.size);
+      buf = iree_string_view_empty();
+      state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_TOOL_NAME;
+      continue;
+    }
+
+    if (state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE) {
+      const iree_host_size_t close_val_pos =
+          loom_serve_text_find_substring(piece, constraint->syntax.value_close);
+      const iree_host_size_t close_call_pos = loom_serve_text_find_substring(
+          piece, constraint->syntax.after_value_to_close);
+      if (close_val_pos != IREE_STRING_VIEW_NPOS &&
+          (close_call_pos == IREE_STRING_VIEW_NPOS ||
+           close_val_pos <= close_call_pos)) {
+        piece = iree_string_view_remove_prefix(
+            piece, close_val_pos + constraint->syntax.value_close.size);
+        buf = iree_string_view_empty();
+        state = constraint->tools[active_tool].has_properties
+                    ? LOOM_SERVE_TEXT_TOOL_CONSTRAINT_AFTER_ARG_VALUE
+                    : LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE;
+        continue;
+      }
+      if (close_call_pos != IREE_STRING_VIEW_NPOS) {
+        piece = iree_string_view_remove_prefix(
+            piece,
+            close_call_pos + constraint->syntax.after_value_to_close.size);
+        buf = iree_string_view_empty();
+        state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_IDLE;
+        continue;
+      }
+      return true;
+    }
+
+    bool transitioned = false;
+    if (state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_TOOL_NAME) {
+      for (iree_host_size_t i = 0; i < constraint->tool_count; ++i) {
+        const iree_string_view_t name =
+            loom_serve_text_tool_name(constraint, i);
+        if (loom_serve_text_tool_can_have_keys(&constraint->tools[i])) {
+          const iree_host_size_t target_len =
+              name.size + constraint->syntax.name_to_key.size;
+          if (buf.size < target_len &&
+              loom_serve_text_concat_matches_at(
+                  name, constraint->syntax.name_to_key, 0, buf)) {
+            const iree_host_size_t rem = target_len - buf.size;
+            if (piece.size <= rem) {
+              if (loom_serve_text_concat_matches_at(
+                      name, constraint->syntax.name_to_key, buf.size, piece)) {
+                return true;
+              }
+            } else if (loom_serve_text_concat_matches_at(
+                           name, constraint->syntax.name_to_key, buf.size,
+                           iree_string_view_substr(piece, 0, rem))) {
+              if (loom_serve_text_tool_piece_valid(
+                      constraint,
+                      constraint->tools[i].has_properties
+                          ? LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY
+                          : LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE,
+                      i, iree_string_view_empty(),
+                      iree_string_view_remove_prefix(piece, rem))) {
+                return true;
+              }
+            }
+          }
+        }
+        const iree_host_size_t close_len =
+            name.size + constraint->syntax.name_to_close.size;
+        if (buf.size < close_len &&
+            loom_serve_text_concat_matches_at(
+                name, constraint->syntax.name_to_close, 0, buf)) {
+          const iree_host_size_t rem = close_len - buf.size;
+          if (piece.size <= rem) {
+            if (loom_serve_text_concat_matches_at(
+                    name, constraint->syntax.name_to_close, buf.size, piece)) {
+              return true;
+            }
+          } else if (loom_serve_text_concat_matches_at(
+                         name, constraint->syntax.name_to_close, buf.size,
+                         iree_string_view_substr(piece, 0, rem))) {
+            piece = iree_string_view_remove_prefix(piece, rem);
+            buf = iree_string_view_empty();
+            state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_IDLE;
+            transitioned = true;
+            break;
+          }
+        }
+      }
+      if (!transitioned) {
+        return false;
+      }
+      continue;
+    }
+
+    if (state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY) {
+      const loom_serve_text_tool_entry_t* tool =
+          &constraint->tools[active_tool];
+      for (iree_host_size_t i = 0; i < tool->param_count; ++i) {
+        const iree_string_view_t param =
+            loom_serve_text_tool_param_name(constraint, tool->param_begin + i);
+        const iree_host_size_t target_len =
+            param.size + constraint->syntax.key_to_value.size;
+        if (buf.size < target_len &&
+            loom_serve_text_concat_matches_at(
+                param, constraint->syntax.key_to_value, 0, buf)) {
+          const iree_host_size_t rem = target_len - buf.size;
+          if (piece.size <= rem) {
+            if (loom_serve_text_concat_matches_at(
+                    param, constraint->syntax.key_to_value, buf.size, piece)) {
+              return true;
+            }
+          } else if (loom_serve_text_concat_matches_at(
+                         param, constraint->syntax.key_to_value, buf.size,
+                         iree_string_view_substr(piece, 0, rem))) {
+            piece = iree_string_view_remove_prefix(piece, rem);
+            buf = iree_string_view_empty();
+            state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE;
+            transitioned = true;
+            break;
+          }
+        }
+      }
+      if (!transitioned) {
+        return false;
+      }
+      continue;
+    }
+
+    if (state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_AFTER_ARG_VALUE) {
+      const loom_serve_text_tool_entry_t* tool =
+          &constraint->tools[active_tool];
+      if (loom_serve_text_tool_can_have_keys(tool) &&
+          buf.size < constraint->syntax.after_value_to_key.size &&
+          loom_serve_text_concat_matches_at(
+              constraint->syntax.after_value_to_key, iree_string_view_empty(),
+              0, buf)) {
+        const iree_host_size_t rem =
+            constraint->syntax.after_value_to_key.size - buf.size;
+        if (piece.size <= rem) {
+          if (loom_serve_text_concat_matches_at(
+                  constraint->syntax.after_value_to_key,
+                  iree_string_view_empty(), buf.size, piece)) {
+            return true;
+          }
+        } else if (loom_serve_text_concat_matches_at(
+                       constraint->syntax.after_value_to_key,
+                       iree_string_view_empty(), buf.size,
+                       iree_string_view_substr(piece, 0, rem))) {
+          piece = iree_string_view_remove_prefix(piece, rem);
+          buf = iree_string_view_empty();
+          state = tool->has_properties
+                      ? LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY
+                      : LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_VALUE;
+          continue;
+        }
+      }
+      if (buf.size < constraint->syntax.after_value_to_close.size &&
+          loom_serve_text_concat_matches_at(
+              constraint->syntax.after_value_to_close, iree_string_view_empty(),
+              0, buf)) {
+        const iree_host_size_t rem =
+            constraint->syntax.after_value_to_close.size - buf.size;
+        if (piece.size <= rem) {
+          if (loom_serve_text_concat_matches_at(
+                  constraint->syntax.after_value_to_close,
+                  iree_string_view_empty(), buf.size, piece)) {
+            return true;
+          }
+        } else if (loom_serve_text_concat_matches_at(
+                       constraint->syntax.after_value_to_close,
+                       iree_string_view_empty(), buf.size,
+                       iree_string_view_substr(piece, 0, rem))) {
+          piece = iree_string_view_remove_prefix(piece, rem);
+          buf = iree_string_view_empty();
+          state = LOOM_SERVE_TEXT_TOOL_CONSTRAINT_IDLE;
+          continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool loom_serve_text_tool_collect_first_bytes(
+    const loom_serve_text_tool_constraint_t* constraint,
+    iree_string_view_t prefix, uint64_t first_byte_mask[4]) {
   memset(first_byte_mask, 0, 4 * sizeof(uint64_t));
-  iree_host_size_t count = 0;
+  bool found = false;
   if (constraint->state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_TOOL_NAME) {
     for (iree_host_size_t i = 0; i < constraint->tool_count; ++i) {
       const iree_string_view_t name = loom_serve_text_tool_name(constraint, i);
@@ -951,13 +1230,10 @@ static iree_host_size_t loom_serve_text_tool_collect_targets(
         if (prefix.size < total &&
             loom_serve_text_concat_matches_at(
                 name, constraint->syntax.name_to_key, 0, prefix)) {
-          if (count < capacity) {
-            out_targets[count++] = (loom_serve_text_tool_target_t){
-                name, constraint->syntax.name_to_key};
-          }
           const uint8_t b = loom_serve_text_concat_byte(
               name, constraint->syntax.name_to_key, prefix.size);
           first_byte_mask[b >> 6] |= 1ull << (b & 63);
+          found = true;
         }
       }
       const iree_host_size_t close_total =
@@ -965,13 +1241,10 @@ static iree_host_size_t loom_serve_text_tool_collect_targets(
       if (prefix.size < close_total &&
           loom_serve_text_concat_matches_at(
               name, constraint->syntax.name_to_close, 0, prefix)) {
-        if (count < capacity) {
-          out_targets[count++] = (loom_serve_text_tool_target_t){
-              name, constraint->syntax.name_to_close};
-        }
         const uint8_t b = loom_serve_text_concat_byte(
             name, constraint->syntax.name_to_close, prefix.size);
         first_byte_mask[b >> 6] |= 1ull << (b & 63);
+        found = true;
       }
     }
   } else if (constraint->state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY) {
@@ -985,13 +1258,10 @@ static iree_host_size_t loom_serve_text_tool_collect_targets(
       if (prefix.size < total &&
           loom_serve_text_concat_matches_at(
               param, constraint->syntax.key_to_value, 0, prefix)) {
-        if (count < capacity) {
-          out_targets[count++] = (loom_serve_text_tool_target_t){
-              param, constraint->syntax.key_to_value};
-        }
         const uint8_t b = loom_serve_text_concat_byte(
             param, constraint->syntax.key_to_value, prefix.size);
         first_byte_mask[b >> 6] |= 1ull << (b & 63);
+        found = true;
       }
     }
   } else if (constraint->state ==
@@ -1003,28 +1273,22 @@ static iree_host_size_t loom_serve_text_tool_collect_targets(
         loom_serve_text_concat_matches_at(constraint->syntax.after_value_to_key,
                                           iree_string_view_empty(), 0,
                                           prefix)) {
-      if (count < capacity) {
-        out_targets[count++] = (loom_serve_text_tool_target_t){
-            constraint->syntax.after_value_to_key, iree_string_view_empty()};
-      }
       const uint8_t b =
           (uint8_t)constraint->syntax.after_value_to_key.data[prefix.size];
       first_byte_mask[b >> 6] |= 1ull << (b & 63);
+      found = true;
     }
     if (prefix.size < constraint->syntax.after_value_to_close.size &&
         loom_serve_text_concat_matches_at(
             constraint->syntax.after_value_to_close, iree_string_view_empty(),
             0, prefix)) {
-      if (count < capacity) {
-        out_targets[count++] = (loom_serve_text_tool_target_t){
-            constraint->syntax.after_value_to_close, iree_string_view_empty()};
-      }
       const uint8_t b =
           (uint8_t)constraint->syntax.after_value_to_close.data[prefix.size];
       first_byte_mask[b >> 6] |= 1ull << (b & 63);
+      found = true;
     }
   }
-  return count;
+  return found;
 }
 
 iree_status_t loom_serve_text_tool_constraint_fill_mask(
@@ -1046,29 +1310,13 @@ iree_status_t loom_serve_text_tool_constraint_fill_mask(
 
   const iree_string_view_t prefix =
       iree_string_builder_view(&constraint->buffer);
-  const iree_host_size_t max_targets =
-      constraint->state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_TOOL_NAME
-          ? constraint->tool_count * 2
-          : (constraint->state == LOOM_SERVE_TEXT_TOOL_CONSTRAINT_ARG_KEY
-                 ? constraint->tools[constraint->active_tool].param_count
-                 : 2);
-  loom_serve_text_tool_target_t stack_targets[64];
-  loom_serve_text_tool_target_t* targets = stack_targets;
-  bool heap_targets = false;
-  if (max_targets > IREE_ARRAYSIZE(stack_targets)) {
-    IREE_RETURN_IF_ERROR(
-        iree_allocator_malloc_array(constraint->host_allocator, max_targets,
-                                    sizeof(*targets), (void**)&targets));
-    heap_targets = true;
-  }
-
   uint64_t first_byte_mask[4];
-  const iree_host_size_t target_count = loom_serve_text_tool_collect_targets(
-      constraint, prefix, targets, max_targets, first_byte_mask);
+  const bool has_targets = loom_serve_text_tool_collect_first_bytes(
+      constraint, prefix, first_byte_mask);
 
   memset(mask_words, 0, vocab->mask_words * sizeof(uint32_t));
   iree_host_size_t allowed_count = 0;
-  if (target_count) {
+  if (has_targets) {
     for (iree_host_size_t id = 0; id < vocab->capacity; ++id) {
       if ((int32_t)id == vocab->eos_token) {
         continue;
@@ -1085,20 +1333,15 @@ iree_status_t loom_serve_text_tool_constraint_fill_mask(
       }
       const iree_string_view_t piece =
           iree_make_string_view(data, entry.length);
-      for (iree_host_size_t t = 0; t < target_count; ++t) {
-        if (loom_serve_text_concat_matches_at(
-                targets[t].part_a, targets[t].part_b, prefix.size, piece)) {
-          mask_words[id >> 5] |= 1u << (id & 31);
-          ++allowed_count;
-          break;
-        }
+      if (loom_serve_text_tool_piece_valid(constraint, constraint->state,
+                                           constraint->active_tool, prefix,
+                                           piece)) {
+        mask_words[id >> 5] |= 1u << (id & 31);
+        ++allowed_count;
       }
     }
   }
 
-  if (heap_targets) {
-    iree_allocator_free(constraint->host_allocator, targets);
-  }
   if (!allowed_count) {
     // Never emit an all-zero mask; release cleanly to unconstrained mode.
     loom_serve_text_tool_constraint_reset(constraint);

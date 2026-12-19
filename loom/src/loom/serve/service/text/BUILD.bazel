@@ -585,6 +585,33 @@ loom_cc_test(
 )
 
 loom_cc_library(
+    name = "tool_constraint",
+    srcs = ["tool_constraint.c"],
+    hdrs = ["tool_constraint.h"],
+    deps = [
+        ":model",
+        ":tool_schemas",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tokenizer/vocab",
+    ],
+)
+
+loom_cc_test(
+    name = "tool_constraint_test",
+    srcs = ["tool_constraint_test.cc"],
+    deps = [
+        ":tool_constraint",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
+        "//runtime/src/iree/tokenizer/vocab",
+    ],
+)
+
+loom_cc_library(
     name = "chat",
     srcs = [
         "chat.c",

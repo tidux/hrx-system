@@ -21,6 +21,7 @@
 #include "loom/serve/service/text/scheduling_quantum.h"
 #include "loom/serve/service/text/service.h"
 #include "loom/serve/service/text/service_capacity.h"
+#include "loom/serve/service/text/tool_constraint.h"
 #include "loom/service/execution_reconfiguration.h"
 #include "loom/service/telemetry/tracing.h"
 
@@ -148,6 +149,16 @@ struct loom_serve_text_service_t {
   iree_string_builder_t scratch;
   // Shared validated tool records used after complete source parsing.
   loom_serve_text_tool_calls_t tool_calls;
+  // Shared decoded vocabulary and reusable per-epoch constraint sidecars when
+  // the package advertises llm.tool_syntax and llm.token_mask.
+  struct {
+    loom_serve_text_tool_syntax_kind_t syntax;
+    loom_serve_text_tool_vocab_t* vocab;
+    iree_host_size_t mask_words;
+    loom_serve_text_verification_stops_t* verification_stops;
+    loom_serve_text_token_mask_t* token_masks;
+    uint32_t* mask_storage;
+  } tool_constraints;
   // Completion parser/formatter backing reused by all serialized output jobs.
   loom_serve_text_chat_scratch_t completion_scratch;
   // Stable retained records backed by the shared application host block pool.

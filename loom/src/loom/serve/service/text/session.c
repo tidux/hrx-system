@@ -76,6 +76,7 @@ void loom_serve_text_session_release_request(
   iree_status_t work_status = session->request.failure;
   iree_status_t delivery_status = session->request.publication.failure;
   loom_serve_text_media_request_free(session->request.media);
+  loom_serve_text_tool_constraint_free(session->request.tool_constraint);
   loom_serve_text_decoder_end(&session->decoder);
   loom_serve_text_chat_deinitialize(&session->request.chat);
   loom_serve_text_sequence_deinitialize(&session->request.sequence);

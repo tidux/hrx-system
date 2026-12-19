@@ -70,6 +70,8 @@ typedef struct loom_serve_text_source_t {
   // Per-span packed u32 bitmask word count when token_mask_supported is true;
   // zero when the package does not support token masks.
   iree_host_size_t token_mask_words;
+  // Optional tool-call framing syntax negotiated from llm.tool_syntax.
+  loom_serve_text_tool_syntax_kind_t tool_syntax;
   // Effective prefill capacity selected by source preparation.
   iree_host_size_t prefill_capacity;
   // Leading direct-row stages sharing one immutable parameter placement.

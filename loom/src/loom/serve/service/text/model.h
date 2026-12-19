@@ -186,6 +186,12 @@ typedef struct loom_serve_text_verification_stops_t {
   int32_t token_ids[LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY];
 } loom_serve_text_verification_stops_t;
 
+typedef enum loom_serve_text_tool_syntax_kind_e {
+  LOOM_SERVE_TEXT_TOOL_SYNTAX_NONE = 0,
+  LOOM_SERVE_TEXT_TOOL_SYNTAX_GLM = 1,
+  LOOM_SERVE_TEXT_TOOL_SYNTAX_QWEN_XML = 2,
+} loom_serve_text_tool_syntax_kind_t;
+
 // Per-first-span vocabulary bitmask constraining single-step token selection.
 // Bit (id & 31) of words[id >> 5] allows token id; zero bits are masked out
 // before sampling. NULL words with zero word_count leaves the span
@@ -608,6 +614,11 @@ iree_host_size_t loom_serve_text_model_vocab_capacity(
 // the selected source package does not advertise llm.token_mask.
 iree_host_size_t loom_serve_text_model_token_mask_words(
     const loom_serve_text_model_t* model);
+// Declared tool-call framing syntax negotiated from llm.tool_syntax.
+loom_serve_text_tool_syntax_kind_t loom_serve_text_model_tool_syntax(
+    const loom_serve_text_model_t* model);
+// Resolved terminal token ID, or -1 for encode models.
+int32_t loom_serve_text_model_eos_token(const loom_serve_text_model_t* model);
 // Number of distinct native endpoints reserved at model creation. Several
 // logical owners may retain one endpoint without consuming additional slots.
 iree_host_size_t loom_serve_text_model_checkpoint_capacity(

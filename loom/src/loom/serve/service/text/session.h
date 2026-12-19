@@ -16,6 +16,7 @@
 #include "loom/serve/service/text/prefix_cache.h"
 #include "loom/serve/service/text/sequence.h"
 #include "loom/serve/service/text/sink.h"
+#include "loom/serve/service/text/tool_constraint.h"
 #include "loom/service/inspection.h"
 #include "loom/service/outcome.h"
 
@@ -102,6 +103,11 @@ typedef struct loom_serve_text_session_t {
     loom_serve_text_protocol_t protocol;
     // Validated chat or raw completion owning its rendered input and tools.
     loom_serve_text_chat_t chat;
+    // Optional per-request schema-driven tool-call constraint state machine.
+    loom_serve_text_tool_constraint_t* tool_constraint;
+    // True once tool_constraint initialization has been attempted for this
+    // request.
+    bool tool_constraint_initialized;
     // Headless known-input policy, exclusive of chat and transferred at admit.
     loom_serve_text_sequence_t sequence;
     // Owned device features, released as their consuming prefill retires.

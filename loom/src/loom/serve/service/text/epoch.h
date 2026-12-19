@@ -63,6 +63,9 @@ typedef struct loom_serve_text_epoch_row_t {
   iree_host_size_t position;
   // Selected but unconsumed anchor for a decode row.
   int32_t token;
+  // True when an active grammar/tool constraint requires single-step decode
+  // without speculative drafting or continuations on this row.
+  bool constrained;
 } loom_serve_text_epoch_row_t;
 
 // Immutable publication-group admission produced before scheduling policy
@@ -210,6 +213,18 @@ iree_host_size_t loom_serve_text_epoch_prepare(
 iree_status_t loom_serve_text_epoch_try_submit(
     loom_serve_text_model_t* model, loom_service_text_schedule_mode_t mode,
     const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+// Like loom_serve_text_epoch_try_submit, forwarding optional per-first-span
+// verification stops and vocabulary bitmasks for packed submissions.
+iree_status_t loom_serve_text_epoch_try_submit_constrained(
+    loom_serve_text_model_t* model, loom_service_text_schedule_mode_t mode,
+    const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_token_mask_t* token_masks,
     const loom_serve_text_continuation_t* continuation,
     loom_runtime_residency_admission_t* out_admission,
     loom_serve_text_capture_snapshot_t** out_snapshot,

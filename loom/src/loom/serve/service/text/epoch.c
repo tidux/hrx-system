@@ -155,7 +155,7 @@ static bool loom_serve_text_epoch_prepare_continuation_ready(
           proposes ? 1 : span->token_count;
       // The first selected result consumes at least one output. Another
       // verifier needs at least two left, as in ordinary request scheduling.
-      if (options->draft_depth && row->output_count > 2 &&
+      if (!row->constrained && options->draft_depth && row->output_count > 2 &&
           options->context_capacity - row->position >=
               minimum_consumed + width) {
         ready[i] = (loom_serve_ready_span_t){width, width};
@@ -462,9 +462,11 @@ iree_host_size_t loom_serve_text_epoch_prepare(
   return next_row;
 }
 
-iree_status_t loom_serve_text_epoch_try_submit(
+iree_status_t loom_serve_text_epoch_try_submit_constrained(
     loom_serve_text_model_t* model, loom_service_text_schedule_mode_t mode,
     const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_token_mask_t* token_masks,
     const loom_serve_text_continuation_t* continuation,
     loom_runtime_residency_admission_t* out_admission,
     loom_serve_text_capture_snapshot_t** out_snapshot,
@@ -476,9 +478,10 @@ iree_status_t loom_serve_text_epoch_try_submit(
           out_frontier);
     }
     const bool verifies = epoch->proposal_count || epoch->device_epochs == 2;
-    return loom_serve_text_model_try_submit_epoch(
+    return loom_serve_text_model_try_submit_epoch_constrained(
         model, epoch->count, epoch->spans,
         verifies ? epoch->output_limits : NULL,
+        verifies ? verification_stops : NULL, token_masks,
         continuation->span_count ? continuation : NULL, out_admission, NULL,
         out_frontier);
   }
@@ -496,6 +499,18 @@ iree_status_t loom_serve_text_epoch_try_submit(
   }
   return loom_serve_text_row_try_submit_decode(row, out_admission,
                                                out_frontier);
+}
+
+iree_status_t loom_serve_text_epoch_try_submit(
+    loom_serve_text_model_t* model, loom_service_text_schedule_mode_t mode,
+    const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  return loom_serve_text_epoch_try_submit_constrained(
+      model, mode, epoch, NULL, NULL, continuation, out_admission, out_snapshot,
+      out_frontier);
 }
 
 iree_status_t loom_serve_text_epoch_submit(

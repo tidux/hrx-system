@@ -476,6 +476,30 @@ static iree_status_t loom_serve_text_source_resolve_token_mask(
                             LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY);
   }
   source->token_mask_supported = supported;
+  char syntax_storage[32] = {0};
+  iree_host_size_t syntax_length = 0;
+  IREE_RETURN_IF_ERROR(iree_json_try_lookup_string(
+      selection->config, IREE_SV("llm.tool_syntax"), IREE_SV("none"),
+      iree_make_mutable_string_view(syntax_storage, sizeof(syntax_storage)),
+      &syntax_length));
+  const iree_string_view_t syntax =
+      iree_make_string_view(syntax_storage, syntax_length);
+  if (iree_string_view_equal(syntax, IREE_SV("none")) || !syntax.size) {
+    source->tool_syntax = LOOM_SERVE_TEXT_TOOL_SYNTAX_NONE;
+  } else if (iree_string_view_equal(syntax, IREE_SV("glm"))) {
+    source->tool_syntax = LOOM_SERVE_TEXT_TOOL_SYNTAX_GLM;
+  } else if (iree_string_view_equal(syntax, IREE_SV("qwen_xml"))) {
+    source->tool_syntax = LOOM_SERVE_TEXT_TOOL_SYNTAX_QWEN_XML;
+  } else {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "unsupported llm.tool_syntax '%.*s'",
+                            (int)syntax.size, syntax.data);
+  }
+  if (source->tool_syntax != LOOM_SERVE_TEXT_TOOL_SYNTAX_NONE &&
+      !source->token_mask_supported) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "llm.tool_syntax requires llm.token_mask=true");
+  }
   return iree_ok_status();
 }
 

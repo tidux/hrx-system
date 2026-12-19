@@ -410,15 +410,37 @@ static void loom_serve_text_prepare_ready(loom_serve_text_service_t* service,
     return;
   }
   if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL) {
+    if (service->tool_constraints.vocab &&
+        session->request.protocol == LOOM_SERVE_TEXT_PROTOCOL_CHAT &&
+        session->request.chat.tool_schemas.size &&
+        !session->request.tool_constraint_initialized) {
+      session->request.tool_constraint_initialized = true;
+      const loom_serve_text_tool_syntax_t syntax =
+          service->tool_constraints.syntax ==
+                  LOOM_SERVE_TEXT_TOOL_SYNTAX_QWEN_XML
+              ? loom_serve_text_tool_syntax_qwen_xml()
+              : loom_serve_text_tool_syntax_glm();
+      iree_status_t constraint_status = loom_serve_text_tool_constraint_create(
+          service->tool_constraints.vocab, syntax,
+          session->request.chat.tool_schemas, session->host_allocator,
+          &session->request.tool_constraint);
+      if (!iree_status_is_ok(constraint_status)) {
+        iree_status_ignore(constraint_status);
+        session->request.tool_constraint = NULL;
+      }
+    }
     *out_ready = (loom_serve_ready_span_t){
         session->request.input.count - session->request.input.offset, 1};
   } else {
     // An ignored EOS is known input and cannot anchor a speculative span.
     // A final single output cannot amortize drafting. Near the context limit,
     // ordinary decode avoids writing speculative KV beyond allocated capacity.
+    const bool constrained = session->request.tool_constraint &&
+                             loom_serve_text_tool_constraint_is_constrained(
+                                 session->request.tool_constraint);
     const iree_host_size_t width = service->scheduling.draft_depth + 1;
     const bool verify =
-        service->scheduling.draft_depth &&
+        !constrained && service->scheduling.draft_depth &&
         session->request.chat.max_tokens - session->request.output_count > 1 &&
         !loom_serve_text_row_is_eos(session->row) &&
         service->scheduling.context_capacity -
@@ -474,10 +496,84 @@ static iree_status_t loom_serve_text_try_submit_epoch(
   loom_runtime_residency_admission_t admission;
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  IREE_RETURN_IF_ERROR(loom_serve_text_epoch_try_submit(
+  const loom_serve_text_verification_stops_t* verification_stops = NULL;
+  const loom_serve_text_token_mask_t* token_masks = NULL;
+  if (!encodes && service->tool_constraints.vocab &&
+      service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED) {
+    const iree_host_size_t span_count = service->epoch.count;
+    const bool verifies =
+        service->epoch.proposal_count || service->epoch.device_epochs == 2;
+    memset(service->tool_constraints.verification_stops, 0,
+           span_count * sizeof(*service->tool_constraints.verification_stops));
+    memset(service->tool_constraints.token_masks, 0,
+           span_count * sizeof(*service->tool_constraints.token_masks));
+    bool any_stops = false;
+    bool any_masks = false;
+    for (iree_host_size_t i = 0; i < span_count; ++i) {
+      const loom_serve_text_span_t* span = &service->epoch.spans[i];
+      loom_serve_text_session_t* session = service->sessions[span->row_index];
+      loom_serve_text_tool_constraint_t* constraint =
+          session->request.tool_constraint;
+      if (!constraint) {
+        continue;
+      }
+      bool has_spec_continuation = false;
+      if (continuation && continuation->span_count) {
+        for (iree_host_size_t j = 0; j < continuation->span_count; ++j) {
+          if (continuation->spans[j].row_index == span->row_index &&
+              continuation->output_limits && continuation->output_limits[j]) {
+            has_spec_continuation = true;
+            break;
+          }
+        }
+      }
+      const bool speculative =
+          verifies &&
+          (service->epoch.output_limits[i] > 0 || has_spec_continuation);
+      if (loom_serve_text_tool_constraint_is_constrained(constraint)) {
+        if (iree_any_bit_set(span->flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT) &&
+            !iree_any_bit_set(span->flags,
+                              LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE) &&
+            !speculative) {
+          bool constrained = false;
+          IREE_RETURN_IF_ERROR(loom_serve_text_tool_constraint_fill_mask(
+              constraint,
+              service->tool_constraints.mask_storage +
+                  i * service->tool_constraints.mask_words,
+              service->tool_constraints.mask_words,
+              &service->tool_constraints.token_masks[i], &constrained));
+          any_masks |= constrained;
+        }
+      } else if (speculative) {
+        loom_serve_text_verification_stops_t stops =
+            loom_serve_text_tool_constraint_verification_stops(constraint);
+        if (service->epoch.output_limits[i] > 0 && stops.count) {
+          const int32_t anchor = span->token_ids[0];
+          uint32_t kept = 0;
+          for (uint32_t k = 0; k < stops.count; ++k) {
+            if (stops.token_ids[k] != anchor) {
+              stops.token_ids[kept++] = stops.token_ids[k];
+            }
+          }
+          stops.count = kept;
+        }
+        if (stops.count) {
+          service->tool_constraints.verification_stops[i] = stops;
+          any_stops = true;
+        }
+      }
+    }
+    if (any_stops) {
+      verification_stops = service->tool_constraints.verification_stops;
+    }
+    if (any_masks) {
+      token_masks = service->tool_constraints.token_masks;
+    }
+  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_epoch_try_submit_constrained(
       service->model, service->scheduling.schedule_mode, &service->epoch,
-      continuation, &admission, encodes ? &service->capture : NULL,
-      &service->completion.frontier));
+      verification_stops, token_masks, continuation, &admission,
+      encodes ? &service->capture : NULL, &service->completion.frontier));
   if (admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                             "model residency is waiting for capacity");
@@ -515,6 +611,9 @@ static bool loom_serve_text_prepare_epoch_rows(
             session->request.chat.max_tokens - session->request.output_count,
         .position = loom_serve_text_row_position(session->row),
         .token = prefill ? 0 : loom_serve_text_row_token(session->row),
+        .constrained = session->request.tool_constraint &&
+                       loom_serve_text_tool_constraint_is_constrained(
+                           session->request.tool_constraint),
     };
   }
   return has_prefill;
@@ -614,6 +713,17 @@ static void loom_serve_text_publish_epoch(loom_serve_text_service_t* service,
         if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
           session->request.phase = LOOM_SERVE_TEXT_REQUEST_DECODE;
         }
+      }
+    }
+    if (session->request.tool_constraint &&
+        service->epoch.results[i].output_count) {
+      iree_status_t consume_status = loom_serve_text_tool_constraint_consume(
+          session->request.tool_constraint,
+          service->epoch.results[i].output_count,
+          service->epoch.results[i].tokens);
+      if (!iree_status_is_ok(consume_status)) {
+        iree_status_ignore(consume_status);
+        loom_serve_text_tool_constraint_reset(session->request.tool_constraint);
       }
     }
   }
@@ -905,6 +1015,11 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
   loom_runtime_readiness_deinitialize(&service->readiness);
   iree_status_free(service->preparation.result.status);
   loom_serve_text_tool_calls_deinitialize(&service->tool_calls);
+  loom_serve_text_tool_vocab_free(service->tool_constraints.vocab);
+  iree_allocator_free(host_allocator,
+                      service->tool_constraints.verification_stops);
+  iree_allocator_free(host_allocator, service->tool_constraints.token_masks);
+  iree_allocator_free(host_allocator, service->tool_constraints.mask_storage);
   loom_serve_text_chat_scratch_deinitialize(&service->completion_scratch);
   iree_string_builder_deinitialize(&service->scratch);
   loom_serve_text_pending_queue_deinitialize(&service->pending);
@@ -1044,6 +1159,38 @@ iree_status_t loom_serve_text_service_allocate(
   }
   if (iree_status_is_ok(status)) {
     status = loom_serve_text_service_initialize(service, options->row_count);
+  }
+  const loom_serve_text_tool_syntax_kind_t tool_syntax =
+      loom_serve_text_model_tool_syntax(model);
+  const iree_host_size_t mask_words =
+      loom_serve_text_model_token_mask_words(model);
+  if (iree_status_is_ok(status) &&
+      model_mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+      tool_syntax != LOOM_SERVE_TEXT_TOOL_SYNTAX_NONE && mask_words) {
+    service->tool_constraints.syntax = tool_syntax;
+    service->tool_constraints.mask_words = mask_words;
+    status = loom_serve_text_tool_vocab_create(
+        loom_serve_text_model_tokenizer(model),
+        loom_serve_text_model_eos_token(model), host_allocator,
+        &service->tool_constraints.vocab);
+    if (iree_status_is_ok(status)) {
+      status = iree_allocator_malloc_array(
+          host_allocator, service->scheduling.span_capacity,
+          sizeof(*service->tool_constraints.verification_stops),
+          (void**)&service->tool_constraints.verification_stops);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_allocator_malloc_array(
+          host_allocator, service->scheduling.span_capacity,
+          sizeof(*service->tool_constraints.token_masks),
+          (void**)&service->tool_constraints.token_masks);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_allocator_malloc_array(
+          host_allocator, service->scheduling.span_capacity * mask_words,
+          sizeof(*service->tool_constraints.mask_storage),
+          (void**)&service->tool_constraints.mask_storage);
+    }
   }
   if (iree_status_is_ok(status)) {
     status = loom_service_execution_reconfiguration_allocate(

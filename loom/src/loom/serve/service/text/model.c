@@ -990,6 +990,15 @@ iree_host_size_t loom_serve_text_model_token_mask_words(
   return model->source.token_mask_words;
 }
 
+loom_serve_text_tool_syntax_kind_t loom_serve_text_model_tool_syntax(
+    const loom_serve_text_model_t* model) {
+  return model->source.tool_syntax;
+}
+
+int32_t loom_serve_text_model_eos_token(const loom_serve_text_model_t* model) {
+  return model->source.eos_token;
+}
+
 iree_host_size_t loom_serve_text_model_checkpoint_capacity(
     const loom_serve_text_model_t* model) {
   return model->state.checkpoints.capacity;

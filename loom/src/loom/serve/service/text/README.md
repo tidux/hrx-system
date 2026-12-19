@@ -352,13 +352,27 @@ Packages that advertise `llm.verification_stops: 4` use
 their first span's record. Package authors retain `encode_epoch` for older
 runtimes; packages without the capability continue to use it unchanged.
 
+Packages that also advertise `llm.token_mask: true` use
+`encode_epoch_constrained`, adding a second sidecar buffer containing one
+little-endian `{enabled, mask_word[W]}` record per first-plan span, where
+`W = ceil(vocab_capacity / 32)` and bit `id & 31` of `mask_word[id >> 5]`
+allows token `id`. Large-vocabulary packages may emit transfer-plan ranges only
+for spans with `enabled != 0` so unconstrained spans incur zero mask upload
+bandwidth.
+
 Native callers query
-`loom_serve_text_model_verification_stop_capacity` before supplying nonempty
-records to `loom_serve_text_model_submit_epoch_with_verification_stops` or its
-synchronous verification sibling. `NULL` and all-empty records are exactly the
+`loom_serve_text_model_verification_stop_capacity` and
+`loom_serve_text_model_token_mask_words` before supplying nonempty
+records to `loom_serve_text_model_submit_epoch_with_verification_stops`,
+`loom_serve_text_model_submit_epoch_constrained`, or their synchronous
+siblings. `NULL` and all-empty records are exactly the
 legacy submission behavior. A nonempty record for an incapable package returns
 `FAILED_PRECONDITION`; invalid IDs, duplicates, ordinary work, and an anchor
-that is already a stop reject before retained state changes. A selected stop
+that is already a stop reject before retained state changes. A nonempty token
+mask requires `SELECT`, at least one allowed bit within `[0, vocab_capacity)`,
+and single-step non-speculative execution on that span, while allowing
+unconstrained peer spans in the same packed cohort to speculate with their own
+verification stops. A selected stop
 remains pending output rather than becoming retained input, and suppresses
 further speculative advancement owned by that first span. These boundaries
 limit acceptance; they do not choose or filter the proposed token IDs.

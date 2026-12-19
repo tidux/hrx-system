@@ -72,6 +72,10 @@ iree_status_t loom_serve_text_control_initialize(
       (uint64_t)span_capacity * sizeof(uint32_t),
       (uint64_t)span_capacity *
           (1 + LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY) * sizeof(uint32_t),
+      source->token_mask_words
+          ? (uint64_t)span_capacity * (1 + source->token_mask_words) *
+                sizeof(uint32_t)
+          : 0,
   };
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0;
@@ -189,15 +193,20 @@ iree_status_t loom_serve_text_control_initialize(
       device_buffer, device_buffer};
   const iree_vm_signature_type_t step_results[] = {i64, i32};
   const iree_vm_signature_type_t encode_arguments[] = {
-      buffer, buffer, buffer, buffer, i32,    i32,    i32,   i32,
-      i32,    i32,    i32,    i32,    buffer, buffer, buffer};
+      buffer, buffer, buffer, buffer, i32,    i32,    i32,    i32,
+      i32,    i32,    i32,    i32,    buffer, buffer, buffer, buffer};
   const iree_vm_signature_type_t encode_results[] = {i32, buffer, i64, i64};
   const iree_host_size_t encode_argument_count =
-      source->verification_stop_capacity ? IREE_ARRAYSIZE(encode_arguments)
-                                         : IREE_ARRAYSIZE(encode_arguments) - 1;
-  const iree_string_view_t encode_role = source->verification_stop_capacity
-                                             ? IREE_SV("encode_epoch_stops")
-                                             : IREE_SV("encode_epoch");
+      source->token_mask_supported
+          ? IREE_ARRAYSIZE(encode_arguments)
+          : (source->verification_stop_capacity
+                 ? IREE_ARRAYSIZE(encode_arguments) - 1
+                 : IREE_ARRAYSIZE(encode_arguments) - 2);
+  const iree_string_view_t encode_role =
+      source->token_mask_supported
+          ? IREE_SV("encode_epoch_constrained")
+          : (source->verification_stop_capacity ? IREE_SV("encode_epoch_stops")
+                                                : IREE_SV("encode_epoch"));
   const iree_vm_signature_type_t publish_arguments[] = {
       buffer, buffer, buffer, i32,    i32,    i32,    i32,
       i32,    buffer, buffer, buffer, buffer, buffer, buffer};

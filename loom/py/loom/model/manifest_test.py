@@ -214,6 +214,7 @@ def test_native_selected_closure():
         "fixture.card": True,
         "fixture.bias_delta": 1,
         "llm.verification_stops": 4,
+        "llm.token_mask": True,
     }
     assert selected.settings["execution"]["rows"] == 4
     assert set(selected.files) == {

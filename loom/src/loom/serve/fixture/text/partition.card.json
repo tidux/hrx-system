@@ -45,7 +45,8 @@
               "config": {
                 "fixture.card": true,
                 "fixture.bias_delta": 1,
-                "llm.verification_stops": 4
+                "llm.verification_stops": 4,
+                "llm.token_mask": true
               },
               "parameters": {
                 "model": {
@@ -75,7 +76,8 @@
               "config": {
                 "fixture.card": true,
                 "fixture.bias_delta": 1,
-                "llm.verification_stops": 4
+                "llm.verification_stops": 4,
+                "llm.token_mask": true
               },
               "parameters": {
                 "model": {

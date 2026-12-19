@@ -186,6 +186,19 @@ typedef struct loom_serve_text_verification_stops_t {
   int32_t token_ids[LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY];
 } loom_serve_text_verification_stops_t;
 
+// Per-first-span vocabulary bitmask constraining single-step token selection.
+// Bit (id & 31) of words[id >> 5] allows token id; zero bits are masked out
+// before sampling. NULL words with zero word_count leaves the span
+// unconstrained. A nonempty mask requires word_count ==
+// loom_serve_text_model_token_mask_words(model) and at least one allowed bit
+// within [0, loom_serve_text_model_vocab_capacity(model)).
+typedef struct loom_serve_text_token_mask_t {
+  // Borrowed packed bitmask words, copied before submission.
+  const uint32_t* words;
+  // Number of uint32_t words in words; zero when unconstrained.
+  iree_host_size_t word_count;
+} loom_serve_text_token_mask_t;
+
 // One ready input span. Decode is an ordinary length-one span containing the
 // row's previously selected token; model math does not distinguish its source.
 typedef struct loom_serve_text_span_t {
@@ -588,6 +601,13 @@ iree_host_size_t loom_serve_text_model_draft_depth(
 // means the selected source package exposes only ordinary greedy acceptance.
 iree_host_size_t loom_serve_text_model_verification_stop_capacity(
     const loom_serve_text_model_t* model);
+// Tokenizer vocabulary capacity (max token ID + 1), or zero for encode models.
+iree_host_size_t loom_serve_text_model_vocab_capacity(
+    const loom_serve_text_model_t* model);
+// Number of uint32_t bitmask words required per constrained span. Zero means
+// the selected source package does not advertise llm.token_mask.
+iree_host_size_t loom_serve_text_model_token_mask_words(
+    const loom_serve_text_model_t* model);
 // Number of distinct native endpoints reserved at model creation. Several
 // logical owners may retain one endpoint without consuming additional slots.
 iree_host_size_t loom_serve_text_model_checkpoint_capacity(
@@ -717,6 +737,32 @@ iree_status_t loom_serve_text_model_submit_epoch_with_verification_stops(
     loom_serve_text_capture_t** out_capture,
     loom_runtime_execution_frontier_t* out_frontier);
 
+// Constrained submission combining optional per-span verification stops (for
+// unconstrained speculative spans) with optional per-span vocabulary bitmasks
+// (for single-step constrained spans) in the same packed cohort. Both sidecar
+// arrays are indexed by first-plan span ordinal; NULL or all-empty records
+// preserve legacy submission behavior. A nonempty token mask requires SELECT,
+// forbids PROPOSE, speculative output limits, and continuations on that span,
+// and requires a package advertising llm.token_mask.
+iree_status_t loom_serve_text_model_try_submit_epoch_constrained(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_token_mask_t* token_masks,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+iree_status_t loom_serve_text_model_submit_epoch_constrained(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_token_mask_t* token_masks,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier);
+
 // Consumes one successfully completed epoch after both submitted frontiers
 // signal success. Source VM publication commits row positions, returns rejected
 // state, and releases the invocation's parameter pin. Optional out_results has
@@ -742,6 +788,17 @@ iree_status_t loom_serve_text_model_verify_with_verification_stops(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
     const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_result_t* out_results);
+iree_status_t loom_serve_text_model_epoch_constrained(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans,
+    const loom_serve_text_token_mask_t* token_masks);
+iree_status_t loom_serve_text_model_verify_constrained(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_token_mask_t* token_masks,
     const loom_serve_text_continuation_t* continuation,
     loom_serve_text_result_t* out_results);
 

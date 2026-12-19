@@ -22,13 +22,23 @@ iree_status_t loom_serve_text_source_resolve_tokenizer(
   IREE_RETURN_IF_ERROR(iree_vm_buffer_map_read(
       source->terminal_marker, 0,
       iree_vm_buffer_length(source->terminal_marker), &bytes));
+  const iree_tokenizer_vocab_t* vocab =
+      iree_tokenizer_vocab(loom_runtime_tokenizer_value(source->tokenizer));
   source->eos_token = iree_tokenizer_vocab_lookup(
-      iree_tokenizer_vocab(loom_runtime_tokenizer_value(source->tokenizer)),
-      iree_make_string_view((const char*)bytes.data, bytes.data_length));
+      vocab, iree_make_string_view((const char*)bytes.data, bytes.data_length));
   if (source->eos_token < 0) {
     return iree_make_status(IREE_STATUS_NOT_FOUND,
                             "tokenizer has no source-declared terminal marker");
   }
+  source->vocab_capacity = iree_tokenizer_vocab_capacity(vocab);
+  if (source->token_mask_supported && !source->vocab_capacity) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "token mask capability requires a nonempty vocab");
+  }
+  source->token_mask_words =
+      source->token_mask_supported
+          ? iree_host_size_ceil_div(source->vocab_capacity, 32)
+          : 0;
   return iree_ok_status();
 }
 
@@ -445,6 +455,30 @@ static iree_status_t loom_serve_text_source_resolve_verification_stops(
   return iree_ok_status();
 }
 
+static iree_status_t loom_serve_text_source_resolve_token_mask(
+    const loom_serve_text_options_t* options,
+    loom_serve_text_source_t* source) {
+  if (source->mode != LOOM_SERVE_TEXT_MODE_GENERATE) {
+    return iree_ok_status();
+  }
+  if (!options->sources.card) {
+    source->token_mask_supported = true;
+    return iree_ok_status();
+  }
+  const loom_model_selection_t* selection =
+      loom_model_card_selection(options->sources.card);
+  bool supported = false;
+  IREE_RETURN_IF_ERROR(iree_json_try_lookup_bool(
+      selection->config, IREE_SV("llm.token_mask"), false, &supported));
+  if (supported && !source->verification_stop_capacity) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "llm.token_mask requires llm.verification_stops=%d",
+                            LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY);
+  }
+  source->token_mask_supported = supported;
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_source_initialize(
     loom_runtime_jit_t* jit, const loom_serve_text_options_t* options,
     uint64_t elastic_limit_bytes, iree_allocator_t host_allocator,
@@ -457,6 +491,8 @@ iree_status_t loom_serve_text_source_initialize(
   out_source->host_allocator = host_allocator;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_source_resolve_verification_stops(options, out_source));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_source_resolve_token_mask(options, out_source));
   IREE_RETURN_IF_ERROR(
       iree_vm_environment_allocate(host_allocator, &out_source->environment));
   IREE_RETURN_IF_ERROR(
@@ -535,9 +571,11 @@ iree_status_t loom_serve_text_source_initialize(
 iree_status_t loom_serve_text_source_compile_control(
     loom_runtime_jit_t* jit, const loom_serve_text_options_t* options,
     loom_serve_text_source_t* source) {
-  const iree_string_view_t encode_epoch = source->verification_stop_capacity
-                                              ? IREE_SV("encode_epoch_stops")
-                                              : IREE_SV("encode_epoch");
+  const iree_string_view_t encode_epoch =
+      source->token_mask_supported
+          ? IREE_SV("encode_epoch_constrained")
+          : (source->verification_stop_capacity ? IREE_SV("encode_epoch_stops")
+                                                : IREE_SV("encode_epoch"));
   const iree_string_view_t generation_roots[] = {IREE_SVL("step"),
                                                  IREE_SVL("epoch"),
                                                  encode_epoch,

@@ -814,4 +814,183 @@ TEST_F(DraftedTextServiceTest, ReturningCreditRejoinsContinuingPrompts) {
   EXPECT_GT(cohorts[resumed].spans.at(2).verification_epochs, 0u);
 }
 
+TEST_F(DraftedTextServiceTest, TokenMasksConstrainPackedSpansIndependently) {
+  constexpr size_t kRowCount = 3;
+  ASSERT_NO_FATAL_FAILURE(
+      StartOwner(1, LOOM_SERVICE_TEXT_PACKING_MIXED, kRowCount, 20, kRowCount));
+  EXPECT_EQ(loom_serve_text_model_vocab_capacity(model_), 4u);
+  EXPECT_EQ(loom_serve_text_model_token_mask_words(model_), 1u);
+
+  const auto select = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT;
+  const int32_t prompts[kRowCount] = {
+      Oracle::Id('b'),
+      Oracle::Id('b'),
+      Oracle::Id('b'),
+  };
+  std::array<loom_serve_text_span_t, kRowCount> spans;
+  for (size_t i = 0; i < kRowCount; ++i) {
+    spans[i] = {i, 1, &prompts[i], select};
+  }
+  // Unconstrained prediction after prompt 'b' is 'a' (ID 0).
+  const uint32_t disallow_a = (1u << Oracle::Id('b')) | (1u << Oracle::Id('x'));
+  const uint32_t allow_a = (1u << Oracle::Id('a')) | (1u << Oracle::Id('x'));
+  const std::array<loom_serve_text_token_mask_t, kRowCount> masks = {{
+      {nullptr, 0},
+      {&disallow_a, 1},
+      {&allow_a, 1},
+  }};
+  IREE_ASSERT_OK(loom_serve_text_model_epoch_constrained(
+      model_, spans.size(), spans.data(), masks.data()));
+
+  EXPECT_EQ(loom_serve_text_row_token(loom_serve_text_model_row(model_, 0)),
+            Oracle::Id('a'));
+  EXPECT_EQ(loom_serve_text_row_token(loom_serve_text_model_row(model_, 1)),
+            Oracle::Id('b'));
+  EXPECT_EQ(loom_serve_text_row_token(loom_serve_text_model_row(model_, 2)),
+            Oracle::Id('a'));
+
+  // Force a single allowed token ('x') on row 1 in a follow-up decode step.
+  const int32_t anchor =
+      loom_serve_text_row_token(loom_serve_text_model_row(model_, 1));
+  const loom_serve_text_span_t decode_span = {1, 1, &anchor, select};
+  const uint32_t only_x = 1u << Oracle::Id('x');
+  const loom_serve_text_token_mask_t only_x_mask = {&only_x, 1};
+  IREE_ASSERT_OK(loom_serve_text_model_epoch_constrained(
+      model_, 1, &decode_span, &only_x_mask));
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 1)),
+            2u);
+  EXPECT_EQ(loom_serve_text_row_token(loom_serve_text_model_row(model_, 1)),
+            Oracle::Id('x'));
+}
+
+TEST_F(DraftedTextServiceTest,
+       TokenMaskComposesWithVerificationStopsInMixedCohort) {
+  constexpr size_t kRowCount = 2;
+  ASSERT_NO_FATAL_FAILURE(
+      StartOwner(1, LOOM_SERVICE_TEXT_PACKING_MIXED, kRowCount, 20, kRowCount));
+
+  const auto select = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT;
+  const int32_t prompts[kRowCount] = {Oracle::Id('b'), Oracle::Id('b')};
+  const loom_serve_text_span_t initial[kRowCount] = {
+      {0, 1, &prompts[0], select},
+      {1, 1, &prompts[1], select},
+  };
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, kRowCount, initial));
+
+  // Row 0 stops speculatively at trigger token 'x', leaving 'x' pending.
+  const int32_t draft_tokens[4] = {Oracle::Id('a'), Oracle::Id('x'),
+                                   Oracle::Id('a'), Oracle::Id('b')};
+  const loom_serve_text_span_t stop_span = {0, 4, draft_tokens, select};
+  const uint32_t stop_limit = 4;
+  const loom_serve_text_verification_stops_t trigger_stop = {1,
+                                                             {Oracle::Id('x')}};
+  loom_serve_text_result_t trigger_result;
+  IREE_ASSERT_OK(loom_serve_text_model_verify_with_verification_stops(
+      model_, 1, &stop_span, &stop_limit, &trigger_stop, nullptr,
+      &trigger_result));
+  ASSERT_EQ(trigger_result.output_count, 1u);
+  EXPECT_EQ(trigger_result.tokens[0], Oracle::Id('x'));
+
+  // Next epoch packs Row 0 (single-step constrained after trigger 'x') with
+  // Row 1 (speculative with its own verification stop 'b').
+  const int32_t row0_anchor =
+      loom_serve_text_row_token(loom_serve_text_model_row(model_, 0));
+  const loom_serve_text_span_t mixed_spans[kRowCount] = {
+      {0, 1, &row0_anchor, select},
+      {1, 4, draft_tokens, select},
+  };
+  const uint32_t mixed_limits[kRowCount] = {0, 4};
+  const loom_serve_text_verification_stops_t mixed_stops[kRowCount] = {
+      {0, {}},
+      {1, {Oracle::Id('b')}},
+  };
+  const uint32_t only_b = 1u << Oracle::Id('b');
+  const loom_serve_text_token_mask_t mixed_masks[kRowCount] = {
+      {&only_b, 1},
+      {nullptr, 0},
+  };
+  std::array<loom_serve_text_result_t, kRowCount> mixed_results;
+  IREE_ASSERT_OK(loom_serve_text_model_verify_constrained(
+      model_, kRowCount, mixed_spans, mixed_limits, mixed_stops, mixed_masks,
+      nullptr, mixed_results.data()));
+
+  EXPECT_EQ(mixed_results[0].consumed_count, 1u);
+  ASSERT_EQ(mixed_results[0].output_count, 1u);
+  EXPECT_EQ(mixed_results[0].tokens[0], Oracle::Id('b'));
+  EXPECT_EQ(loom_serve_text_row_token(loom_serve_text_model_row(model_, 0)),
+            Oracle::Id('b'));
+
+  EXPECT_EQ(mixed_results[1].consumed_count, 3u);
+  ASSERT_EQ(mixed_results[1].output_count, 3u);
+  EXPECT_EQ(mixed_results[1].tokens[0], Oracle::Id('x'));
+  EXPECT_EQ(mixed_results[1].tokens[1], Oracle::Id('a'));
+  EXPECT_EQ(mixed_results[1].tokens[2], Oracle::Id('b'));
+}
+
+TEST_F(DraftedTextServiceTest,
+       TokenMaskValidationRejectsInvalidRequestsWithoutMutatingRows) {
+  ASSERT_NO_FATAL_FAILURE(StartOwner(1));
+  const auto select = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT;
+  const int32_t prompt = Oracle::Id('b');
+  const loom_serve_text_span_t initial = {0, 1, &prompt, select};
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &initial));
+
+  const int32_t anchor =
+      loom_serve_text_row_token(loom_serve_text_model_row(model_, 0));
+  const loom_serve_text_span_t decode_span = {0, 1, &anchor, select};
+  const uint32_t valid_word = 1u << Oracle::Id('b');
+  const uint32_t zero_word = 0u;
+  const uint32_t out_of_vocab_word = 1u << 4;
+
+  const loom_serve_text_token_mask_t null_with_count = {nullptr, 1};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_epoch_constrained(
+                            model_, 1, &decode_span, &null_with_count));
+
+  const loom_serve_text_token_mask_t wrong_count = {&valid_word, 2};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_epoch_constrained(
+                            model_, 1, &decode_span, &wrong_count));
+
+  const loom_serve_text_token_mask_t empty_bits = {&zero_word, 1};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_epoch_constrained(
+                            model_, 1, &decode_span, &empty_bits));
+
+  const loom_serve_text_token_mask_t only_oob_bits = {&out_of_vocab_word, 1};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_epoch_constrained(
+                            model_, 1, &decode_span, &only_oob_bits));
+
+  const loom_serve_text_span_t unselected = {0, 1, &anchor, 0};
+  const loom_serve_text_token_mask_t valid_mask = {&valid_word, 1};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_epoch_constrained(
+                            model_, 1, &unselected, &valid_mask));
+
+  const loom_serve_text_span_t propose_span = {
+      0, 4, &anchor, select | LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE};
+  const uint32_t spec_limit = 4;
+  loom_serve_text_result_t result;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_verify_constrained(
+                            model_, 1, &propose_span, &spec_limit, nullptr,
+                            &valid_mask, nullptr, &result));
+
+  const uint32_t known_limit = 0;
+  const loom_serve_text_span_t next_span = {
+      0, 4, nullptr, select | LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE};
+  const uint32_t next_limit = 4;
+  const loom_serve_text_continuation_t continuation = {1, &next_span,
+                                                       &next_limit};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_model_verify_constrained(
+                            model_, 1, &decode_span, &known_limit, nullptr,
+                            &valid_mask, &continuation, &result));
+
+  const auto* row = loom_serve_text_model_row(model_, 0);
+  EXPECT_EQ(loom_serve_text_row_position(row), 1u);
+  EXPECT_EQ(loom_serve_text_row_token(row), Oracle::Id('a'));
+}
+
 }  // namespace

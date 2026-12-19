@@ -96,8 +96,14 @@ TEST_F(SourceEpochUploadTest, LivePacketsPreserveUnusedHostAndDeviceCapacity) {
                                            i * sizeof(uint32_t)),
                 0u);
     }
+    const size_t mask_offset = stop_offset + span_count * 5 * sizeof(uint32_t);
+    for (size_t i = 0; i < span_count * 2; ++i) {
+      EXPECT_EQ(iree_unaligned_load_le_u32(host[0].data + mask_offset +
+                                           i * sizeof(uint32_t)),
+                0u);
+    }
     const std::array<size_t, 2> live_lengths = {
-        stop_offset + span_count * 5 * sizeof(uint32_t),
+        mask_offset + span_count * 2 * sizeof(uint32_t),
         span_count * tokens_per_span * sizeof(int32_t)};
     for (size_t row = 0; row < span_count; ++row) {
       EXPECT_EQ(

@@ -612,9 +612,9 @@ func.def @encode_mixed_media(%plan: buffer, %media_plan: buffer, %media_count: i
 }
 
 // Device packets preserve both ordered sets of nine-field plan records.
-// Verification stops follow those packets and stay indexed by first span even
-// when the second set is compact.
-func.def @encode_epoch_impl(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer, %has_stops: i1) -> (i32, buffer, i64, i64) {
+// Verification stops and per-span token masks follow those packets and stay
+// indexed by first span even when the second set is compact.
+func.def @encode_epoch_impl(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer, %has_stops: i1, %masks: buffer, %has_masks: i1) -> (i32, buffer, i64, i64) {
   %origin = index.constant 0 : offset
   %header_bytes = index.constant 24 : offset
   %count64 = scalar.extui %first_count : i32 to i64
@@ -641,6 +641,15 @@ func.def @encode_epoch_impl(%control_state: buffer, %plan: buffer, %inputs: buff
     buffer.copy %stops[%origin], %metadata[%stop_offset], %stop_bytes
   } else {
     buffer.fill %c0, %metadata[%stop_offset], %stop_bytes : i32
+  }
+  %mask_record_bytes = scalar.constant 8 : i64
+  %mask_length = scalar.muli %count64, %mask_record_bytes : i64
+  %mask_bytes = index.cast %mask_length : i64 to offset
+  %mask_offset = index.add %stop_offset, %stop_bytes : offset
+  scf.if %has_masks {
+    buffer.copy %masks[%origin], %metadata[%mask_offset], %mask_bytes
+  } else {
+    buffer.fill %c0, %metadata[%mask_offset], %mask_bytes : i32
   }
   %has_media = scalar.cmpi ne, %media_count, %c0 : i32
   %input_count64 = scalar.extui %input_count : i32 to i64
@@ -671,7 +680,8 @@ func.def @encode_epoch_impl(%control_state: buffer, %plan: buffer, %inputs: buff
   %one64 = scalar.constant 1 : i64
   %header_length = index.cast %header_bytes : offset to i64
   %metadata_prefix_length = scalar.addi %header_length, %plan_length : i64
-  %metadata_length = scalar.addi %metadata_prefix_length, %stop_length : i64
+  %metadata_with_stops = scalar.addi %metadata_prefix_length, %stop_length : i64
+  %metadata_length = scalar.addi %metadata_with_stops, %mask_length : i64
   view.store %zero64, %transfers[0, 0] : i64, view<2x5xi64>
   view.store %zero64, %transfers[0, 1] : i64, view<2x5xi64>
   view.store %zero64, %transfers[0, 2] : i64, view<2x5xi64>
@@ -688,16 +698,23 @@ func.def @encode_epoch_impl(%control_state: buffer, %plan: buffer, %inputs: buff
 }
 
 // Released runtimes bind this role. New packages preserve its exact signature
-// and lower it through the stop-aware implementation with an empty sidecar.
+// and lower it through the constrained implementation with empty sidecars.
 func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
   %empty = scalar.constant 0 : i1
-  %count, %transfers, %transfer_begin, %transfer_length = func.call @encode_epoch_impl(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_token_count, %next_token_count, %eos, %metadata, %tokens, %plan, %empty) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1) -> (i32, buffer, i64, i64)
+  %count, %transfers, %transfer_begin, %transfer_length = func.call @encode_epoch_impl(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_token_count, %next_token_count, %eos, %metadata, %tokens, %plan, %empty, %plan, %empty) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1, buffer, i1) -> (i32, buffer, i64, i64)
   func.return %count, %transfers, %transfer_begin, %transfer_length : i32, buffer, i64, i64
 }
 
 func.def public @encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64) {
   %present = scalar.constant 1 : i1
-  %count, %transfers, %transfer_begin, %transfer_length = func.call @encode_epoch_impl(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_token_count, %next_token_count, %eos, %metadata, %tokens, %stops, %present) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1) -> (i32, buffer, i64, i64)
+  %empty = scalar.constant 0 : i1
+  %count, %transfers, %transfer_begin, %transfer_length = func.call @encode_epoch_impl(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_token_count, %next_token_count, %eos, %metadata, %tokens, %stops, %present, %plan, %empty) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1, buffer, i1) -> (i32, buffer, i64, i64)
+  func.return %count, %transfers, %transfer_begin, %transfer_length : i32, buffer, i64, i64
+}
+
+func.def public @encode_epoch_constrained(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer, %masks: buffer) -> (i32, buffer, i64, i64) {
+  %present = scalar.constant 1 : i1
+  %count, %transfers, %transfer_begin, %transfer_length = func.call @encode_epoch_impl(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_token_count, %next_token_count, %eos, %metadata, %tokens, %stops, %present, %masks, %present) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, i1, buffer, i1) -> (i32, buffer, i64, i64)
   func.return %count, %transfers, %transfer_begin, %transfer_length : i32, buffer, i64, i64
 }
 

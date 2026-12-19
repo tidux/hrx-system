@@ -34,7 +34,10 @@ enum {
   TEXT_HOST_PROPOSAL_COUNTS = 11,
   // LE u32 count followed by four LE i32 stop IDs per first-plan ordinal.
   TEXT_HOST_VERIFICATION_STOPS = 12,
-  TEXT_HOST_BUFFER_COUNT = 13,
+  // LE u32 enabled flag followed by token_mask_words LE u32 bitmask words per
+  // first-plan ordinal.
+  TEXT_HOST_TOKEN_MASKS = 13,
+  TEXT_HOST_BUFFER_COUNT = 14,
 };
 
 // Linked model-wide VM control and its borrowed native capabilities. The

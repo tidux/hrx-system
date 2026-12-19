@@ -62,6 +62,14 @@ typedef struct loom_serve_text_source_t {
   // Per-span speculative verification-stop capacity negotiated from the
   // package contract. Zero selects the released encode_epoch role.
   iree_host_size_t verification_stop_capacity;
+  // True when the package advertises per-span vocabulary bitmask selection
+  // through encode_epoch_constrained.
+  bool token_mask_supported;
+  // Vocabulary capacity resolved once against the tokenizer (max token ID + 1).
+  iree_host_size_t vocab_capacity;
+  // Per-span packed u32 bitmask word count when token_mask_supported is true;
+  // zero when the package does not support token masks.
+  iree_host_size_t token_mask_words;
   // Effective prefill capacity selected by source preparation.
   iree_host_size_t prefill_capacity;
   // Leading direct-row stages sharing one immutable parameter placement.
